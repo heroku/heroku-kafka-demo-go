@@ -159,6 +159,8 @@ type client struct {
 	brokers                 map[int32]*Broker                       // maps broker ids to brokers
 	metadata                map[string]map[int32]*PartitionMetadata // maps topics to partition ids to metadata
 	metadataTopics          map[string]none                         // topics that need to collect metadata
+	topicIDs                map[string]Uuid                         // last topic id seen per topic, to tell a re-created topic from a lagging broker
+	lastPartitions          map[string]map[int32]*PartitionMetadata // last partitions stored per topic, kept when the topic leaves metadata
 	coordinators            map[string]int32                        // Maps consumer group names to coordinating broker IDs
 	transactionCoordinators map[string]int32                        // Maps transaction ids to coordinating broker IDs
 
@@ -206,17 +208,10 @@ func NewClient(addrs []string, conf *Config) (Client, error) {
 		coordinators:            make(map[string]int32),
 		transactionCoordinators: make(map[string]int32),
 	}
-	refresh := func(topics []string) error {
-		deadline := time.Time{}
-		if client.conf.Metadata.Timeout > 0 {
-			deadline = time.Now().Add(client.conf.Metadata.Timeout)
-		}
-		return client.tryRefreshMetadata(topics, client.conf.Metadata.Retry.Max, deadline)
-	}
 	if conf.Metadata.SingleFlight {
-		client.metadataRefresh = newSingleFlightRefresher(refresh)
+		client.metadataRefresh = newSingleFlightRefresher(client.refreshTopics)
 	} else {
-		client.metadataRefresh = refresh
+		client.metadataRefresh = client.refreshTopics
 	}
 
 	if conf.Net.ResolveCanonicalBootstrapServers {
@@ -300,9 +295,9 @@ func (client *client) InitProducerID() (*InitProducerIDResponse, error) {
 		} else {
 			// some error, remove that broker and try again
 			Logger.Printf("Client got error from broker %d when issuing InitProducerID : %v\n", broker.ID(), err)
-			_ = broker.Close()
 			brokerErrors = append(brokerErrors, err)
 			client.deregisterBroker(broker)
+			_ = broker.Close()
 		}
 	}
 
@@ -521,7 +516,18 @@ func (client *client) RefreshMetadata(topics ...string) error {
 	if slices.Contains(topics, "") {
 		return ErrInvalidTopic // this is the error that 0.8.2 and later correctly return
 	}
+	if len(topics) == 0 {
+		topics = nil // all topics; an empty list would ask for none
+	}
 	return client.metadataRefresh(topics)
+}
+
+func (client *client) refreshTopics(topics []string) error {
+	deadline := time.Time{}
+	if client.conf.Metadata.Timeout > 0 {
+		deadline = time.Now().Add(client.conf.Metadata.Timeout)
+	}
+	return client.tryRefreshMetadata(topics, client.conf.Metadata.Retry.Max, deadline)
 }
 
 func (client *client) GetOffset(topic string, partitionID int32, timestamp int64) (int64, error) {
@@ -551,7 +557,7 @@ func (client *client) Controller() (*Broker, error) {
 
 	controller := client.cachedController()
 	if controller == nil {
-		if err := client.refreshMetadata(); err != nil {
+		if err := client.refreshControllerMetadata(); err != nil {
 			return nil, err
 		}
 		controller = client.cachedController()
@@ -561,18 +567,7 @@ func (client *client) Controller() (*Broker, error) {
 		return nil, ErrControllerNotAvailable
 	}
 
-	_ = controller.Open(client.conf)
 	return controller, nil
-}
-
-// deregisterController removes the cached controllerID
-func (client *client) deregisterController() {
-	client.lock.Lock()
-	defer client.lock.Unlock()
-	if controller, ok := client.brokers[client.controllerID]; ok {
-		_ = controller.Close()
-		delete(client.brokers, client.controllerID)
-	}
 }
 
 // RefreshController retrieves the cluster controller from fresh metadata
@@ -582,9 +577,9 @@ func (client *client) RefreshController() (*Broker, error) {
 		return nil, ErrClosedClient
 	}
 
-	client.deregisterController()
-
-	if err := client.refreshMetadata(); err != nil {
+	// keep the old controller registered and connected (otherwise requests
+	// still using it fail with ErrNotConnected)
+	if err := client.refreshControllerMetadata(); err != nil {
 		return nil, err
 	}
 
@@ -593,7 +588,6 @@ func (client *client) RefreshController() (*Broker, error) {
 		return nil, ErrControllerNotAvailable
 	}
 
-	_ = controller.Open(client.conf)
 	return controller, nil
 }
 
@@ -615,7 +609,6 @@ func (client *client) Coordinator(consumerGroup string) (*Broker, error) {
 		return nil, ErrConsumerCoordinatorNotAvailable
 	}
 
-	_ = coordinator.Open(client.conf)
 	return coordinator, nil
 }
 
@@ -654,7 +647,6 @@ func (client *client) TransactionCoordinator(transactionID string) (*Broker, err
 		return nil, ErrConsumerCoordinatorNotAvailable
 	}
 
-	_ = coordinator.Open(client.conf)
 	return coordinator, nil
 }
 
@@ -761,7 +753,9 @@ func (client *client) registerBroker(broker *Broker) {
 }
 
 // deregisterBroker removes a broker from the broker list, and if it's
-// not in the broker list, removes it from seedBrokers.
+// not in the broker list, removes it from seedBrokers. Deregister a failed
+// broker before closing it: while it is still listed, a concurrent lookup can
+// reopen it, and nothing would close that connection.
 func (client *client) deregisterBroker(broker *Broker) {
 	client.lock.Lock()
 	defer client.lock.Unlock()
@@ -793,6 +787,11 @@ func (client *client) resurrectDeadBrokers() {
 func (client *client) LeastLoadedBroker() *Broker {
 	client.lock.RLock()
 	defer client.lock.RUnlock()
+
+	// Close leaves seedBrokers set; opening one now would never be closed
+	if client.brokers == nil {
+		return nil
+	}
 
 	var leastLoadedBroker *Broker
 	pendingRequests := math.MaxInt
@@ -972,6 +971,19 @@ func (client *client) refreshMetadata() error {
 	return nil
 }
 
+// refreshControllerMetadata refreshes the metadata the controller comes from.
+// With Metadata.Full disabled and no tracked topics it asks for no topics,
+// which still returns the brokers and the controller.
+func (client *client) refreshControllerMetadata() error {
+	err := client.refreshMetadata()
+	if errors.Is(err, ErrNoTopicsToUpdateMetadata) {
+		return client.refreshTopics([]string{})
+	}
+	return err
+}
+
+// tryRefreshMetadata fetches metadata for topics: nil asks for all topics
+// and replaces the cache, an empty list asks for brokers and the controller only.
 func (client *client) tryRefreshMetadata(topics []string, attemptsRemaining int, deadline time.Time) error {
 	pastDeadline := func(backoff time.Duration) bool {
 		if !deadline.IsZero() && time.Now().Add(backoff).After(deadline) {
@@ -1009,26 +1021,27 @@ func (client *client) tryRefreshMetadata(topics []string, attemptsRemaining int,
 		allowAutoTopicCreation := client.conf.Metadata.AllowAutoTopicCreation
 		if len(topics) > 0 {
 			DebugLogger.Printf("client/metadata fetching metadata for %v from broker %s\n", topics, broker.addr)
-		} else {
+		} else if topics == nil {
 			allowAutoTopicCreation = false
 			DebugLogger.Printf("client/metadata fetching metadata for all topics from broker %s\n", broker.addr)
+		} else {
+			DebugLogger.Printf("client/metadata fetching brokers and controller from broker %s\n", broker.addr)
 		}
 
 		req := NewMetadataRequest(client.conf.Version, topics)
+		req.Topics = topics // NewMetadataRequest turns an empty list into all topics
 		req.AllowAutoTopicCreation = allowAutoTopicCreation
 
 		response, err := broker.GetMetadata(req)
-		var kerror KError
-		var packetEncodingError PacketEncodingError
 		if err == nil {
 			// When talking to the startup phase of a broker, it is possible to receive an empty metadata set. We should remove that broker and try next broker (https://issues.apache.org/jira/browse/KAFKA-7924).
 			if len(response.Brokers) == 0 {
 				Logger.Printf("client/metadata receiving empty brokers from the metadata response when requesting the broker #%d at %s", broker.ID(), broker.addr)
-				_ = broker.Close()
 				client.deregisterBroker(broker)
+				_ = broker.Close()
 				continue
 			}
-			allKnownMetaData := len(topics) == 0
+			allKnownMetaData := topics == nil
 			// valid response, use it
 			shouldRetry, err := client.updateMetadata(response, allKnownMetaData)
 			if shouldRetry {
@@ -1039,10 +1052,10 @@ func (client *client) tryRefreshMetadata(topics []string, attemptsRemaining int,
 			// concurrent refreshes would short-circuit each other's retries
 			client.updateMetadataMs.Store(time.Now().UnixMilli())
 			return err
-		} else if errors.As(err, &packetEncodingError) {
+		} else if _, ok := errors.AsType[PacketEncodingError](err); ok {
 			// didn't even send, return the error
 			return err
-		} else if errors.As(err, &kerror) {
+		} else if _, ok := errors.AsType[KError](err); ok {
 			// if SASL auth error return as this _should_ be a non retryable err for all brokers
 			if errors.Is(err, ErrSASLAuthenticationFailed) {
 				Logger.Println("client/metadata failed SASL authentication")
@@ -1055,14 +1068,14 @@ func (client *client) tryRefreshMetadata(topics []string, attemptsRemaining int,
 			}
 			// else remove that broker and try again
 			Logger.Printf("client/metadata got error from broker %d while fetching metadata: %v\n", broker.ID(), err)
-			_ = broker.Close()
 			client.deregisterBroker(broker)
+			_ = broker.Close()
 		} else {
 			// some other error, remove that broker and try again
 			Logger.Printf("client/metadata got error from broker %d while fetching metadata: %v\n", broker.ID(), err)
 			brokerErrors = append(brokerErrors, err)
-			_ = broker.Close()
 			client.deregisterBroker(broker)
+			_ = broker.Close()
 		}
 	}
 
@@ -1085,6 +1098,11 @@ func (client *client) updateMetadata(data *MetadataResponse, allKnownMetaData bo
 
 	client.lock.Lock()
 	defer client.lock.Unlock()
+
+	// Close may have run since the check above, leaving nil maps
+	if client.brokers == nil {
+		return false, nil
+	}
 
 	// Check health of existing brokers, including seed brokers, dead
 	// seed brokers, and registered brokers.
@@ -1139,14 +1157,33 @@ func (client *client) updateMetadata(data *MetadataResponse, allKnownMetaData bo
 			continue
 		}
 
+		// a broker with a lagging metadata cache can report an older leader
+		// epoch; keep the newer entry unless the topic id shows the topic was
+		// re-created (leader epochs restart then). Compare with lastPartitions,
+		// which keeps the entry after a lagging broker that did not know the
+		// topic yet removed it from metadata.
+		sameTopic := topic.Uuid != (Uuid{}) && topic.Uuid == client.topicIDs[topic.Name]
+		if client.topicIDs == nil {
+			client.topicIDs = make(map[string]Uuid)
+			client.lastPartitions = make(map[string]map[int32]*PartitionMetadata)
+		}
+		client.topicIDs[topic.Name] = topic.Uuid
+		cached := client.lastPartitions[topic.Name]
+
 		client.metadata[topic.Name] = make(map[int32]*PartitionMetadata, len(topic.Partitions))
 		for _, partition := range topic.Partitions {
+			if newer, ok := cached[partition.ID]; ok && sameTopic &&
+				partition.LeaderEpoch >= 0 && partition.LeaderEpoch < newer.LeaderEpoch {
+				partition = newer
+			}
 			client.metadata[topic.Name][partition.ID] = partition
 			if errors.Is(partition.Err, ErrLeaderNotAvailable) {
 				topicErrs.addError(topic.Name, partition.Err)
 				retry = true
 			}
 		}
+
+		client.lastPartitions[topic.Name] = client.metadata[topic.Name]
 
 		var partitionCache [maxPartitionIndex][]int32
 		partitionCache[allPartitions] = client.setPartitionCache(topic.Name, allPartitions)
@@ -1164,7 +1201,7 @@ func (client *client) cachedCoordinator(consumerGroup string) *Broker {
 	client.lock.RLock()
 	defer client.lock.RUnlock()
 	if coordinatorID, ok := client.coordinators[consumerGroup]; ok {
-		return client.brokers[coordinatorID]
+		return client.openCached(client.brokers[coordinatorID])
 	}
 	return nil
 }
@@ -1173,7 +1210,7 @@ func (client *client) cachedTransactionCoordinator(transactionID string) *Broker
 	client.lock.RLock()
 	defer client.lock.RUnlock()
 	if coordinatorID, ok := client.transactionCoordinators[transactionID]; ok {
-		return client.brokers[coordinatorID]
+		return client.openCached(client.brokers[coordinatorID])
 	}
 	return nil
 }
@@ -1182,7 +1219,18 @@ func (client *client) cachedController() *Broker {
 	client.lock.RLock()
 	defer client.lock.RUnlock()
 
-	return client.brokers[client.controllerID]
+	return client.openCached(client.brokers[client.controllerID])
+}
+
+// openCached opens b while the caller holds the client lock, as cachedLeader
+// does. Opened after the lock is released, a broker that was replaced or
+// closed in between reconnects and is never closed again. The caller must
+// hold the read or write lock.
+func (client *client) openCached(b *Broker) *Broker {
+	if b != nil {
+		_ = b.Open(client.conf)
+	}
+	return b
 }
 
 func computeMetadataBackoff(conf *Config, attemptsRemaining int) time.Duration {
@@ -1231,13 +1279,12 @@ func (client *client) findCoordinator(coordinatorKey string, coordinatorType Coo
 		if err != nil {
 			Logger.Printf("client/coordinator request to broker %s failed: %s\n", broker.Addr(), err)
 
-			var packetEncodingError PacketEncodingError
-			if errors.As(err, &packetEncodingError) {
+			if _, ok := errors.AsType[PacketEncodingError](err); ok {
 				return nil, err
 			} else {
-				_ = broker.Close()
 				brokerErrors = append(brokerErrors, err)
 				client.deregisterBroker(broker)
+				_ = broker.Close()
 				continue
 			}
 		}

@@ -20,6 +20,12 @@ type produceSet struct {
 
 	bufferBytes int
 	bufferCount int
+
+	// resent marks a batch that the fin/retry ordering of the
+	// partitionProducer does not cover: retryBatch sent it straight to a
+	// broker, or a connection error sent the messages behind it back through
+	// the partitionProducer first.
+	resent bool
 }
 
 func newProduceSet(parent *asyncProducer) *produceSet {
@@ -208,6 +214,9 @@ func (ps *produceSet) buildRequest() *ProduceRequest {
 	}
 	if ps.parent.conf.Version.IsAtLeast(V3_7_0_0) {
 		req.Version = 10
+	}
+	if ps.parent.conf.Version.IsAtLeast(V3_8_0_0) {
+		req.Version = 11
 	}
 
 	for topic, partitionSets := range ps.msgs {
