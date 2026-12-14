@@ -231,6 +231,14 @@ func (c *consumerGroup) Consume(ctx context.Context, topics []string, handler Co
 	c.lock.Lock()
 	defer c.lock.Unlock()
 
+	// Close may have left the group between the check above and taking the
+	// lock; joining now would add a member that nothing ever removes
+	select {
+	case <-c.closed:
+		return ErrClosedConsumerGroup
+	default:
+	}
+
 	// Quick exit when no topics are provided
 	if len(topics) == 0 {
 		return fmt.Errorf("no topics provided")
@@ -393,7 +401,7 @@ func (c *consumerGroup) joinSync(ctx context.Context, topics []string, held *hel
 			return nil, join.Err
 		}
 		return c.joinSync(ctx, topics, held, retries)
-	case ErrNotCoordinatorForConsumer, ErrRebalanceInProgress, ErrOffsetsLoadInProgress:
+	case ErrNotCoordinatorForConsumer, ErrConsumerCoordinatorNotAvailable, ErrRebalanceInProgress, ErrOffsetsLoadInProgress:
 		// retry after backoff
 		if retries <= 0 {
 			return nil, join.Err
@@ -470,10 +478,22 @@ func (c *consumerGroup) joinSync(ctx context.Context, topics []string, held *hel
 			return nil, syncGroupResponse.Err
 		}
 		return c.joinSync(ctx, topics, held, retries)
-	case ErrNotCoordinatorForConsumer, ErrRebalanceInProgress, ErrOffsetsLoadInProgress:
+	case ErrNotCoordinatorForConsumer, ErrConsumerCoordinatorNotAvailable, ErrRebalanceInProgress, ErrOffsetsLoadInProgress:
 		// retry after backoff
 		if retries <= 0 {
 			return nil, syncGroupResponse.Err
+		}
+		if held != nil {
+			// the member joined this generation still owning held.claims, so
+			// report it on the retry; a Java 3.3 or earlier leader reassigns
+			// the owned partitions of a member reporting an older generation
+			// without waiting for them to be revoked
+			held.generationID = join.GenerationId
+			// Java 3.3 and earlier leaders read the generation from the
+			// cooperative-sticky user data, whatever the subscription version
+			if s, ok := strategy.(*cooperativeStickyBalanceStrategy); ok {
+				s.generation.Store(join.GenerationId)
+			}
 		}
 		return c.retryJoinSync(ctx, topics, held, retries, true)
 	case ErrFencedInstancedId:
@@ -740,19 +760,28 @@ func (c *consumerGroup) balance(strategy BalanceStrategy, members map[string]Con
 	// refresh metadata for all the subscribed topics in the consumer group
 	// to avoid using stale metadata to assigning partitions
 	err := c.client.RefreshMetadata(allSubscribedTopics...)
-	if err != nil {
+	if err != nil && !errors.Is(err, ErrUnknownTopicOrPartition) {
 		return nil, nil, nil, err
 	}
 
+	// leave out a topic the cluster does not have (otherwise one member
+	// subscribed to it leaves every generation this member leads without an
+	// assignment); the partition watcher counts it as 0 partitions, so the
+	// leader rejoins once it is created
+	assignable := make(map[string][]int32, len(topicPartitions))
 	for topic := range topicPartitions {
 		partitions, err := c.client.Partitions(topic)
+		if errors.Is(err, ErrUnknownTopicOrPartition) {
+			continue
+		}
 		if err != nil {
 			return nil, nil, nil, err
 		}
 		topicPartitions[topic] = partitions
+		assignable[topic] = partitions
 	}
 
-	plan, err := strategy.Plan(members, topicPartitions)
+	plan, err := strategy.Plan(members, assignable)
 	return topicPartitions, allSubscribedTopics, plan, err
 }
 
@@ -890,7 +919,9 @@ func (c *consumerGroup) loopCheckPartitionNumbers(ctx context.Context, allSubscr
 func (c *consumerGroup) topicToPartitionNumbers(topics []string) (map[string]int, error) {
 	topicToPartitionNum := make(map[string]int, len(topics))
 	for _, topic := range topics {
-		if partitionNum, err := c.client.Partitions(topic); err != nil {
+		if partitionNum, err := c.client.Partitions(topic); errors.Is(err, ErrUnknownTopicOrPartition) {
+			topicToPartitionNum[topic] = 0
+		} else if err != nil {
 			Logger.Printf(
 				"consumergroup/%s topic %s get partition number failed due to '%v'\n",
 				c.groupID, topic, err)
